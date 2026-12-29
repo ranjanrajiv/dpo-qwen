@@ -1,214 +1,116 @@
-# Architecture and design
+# Teaching a Code Model by Running Its Code
 
-## 1. Design goals
+*How four failed experiments, one diagnosis and one change made a 7B code model 3 points
+better at Python, and why I still can't say how general that is.*
 
-1. **Untrusted code stays untrusted.** Model-written code, imported reference solutions and
-   the test files built around them run only inside the Docker sandbox. Everything else may
-   *parse* that code (with `ast.parse`) or hash it, never execute it.
-2. **Refuse rather than flatter.** When a result can't be trusted, the system stops with a
-   reason instead of producing a number.
-3. **Every result is traceable.** Any number in a report can be followed back through
-   problem → attempt → execution → ranking → pair → training run → evaluation.
-4. **Every stage can be resumed.** Long runs are interrupted by preempted GPUs, full disks
-   and reboots; restarting must neither redo finished work nor double-count it.
-5. **One change per experiment.** Every setting that could affect a result is recorded, so
-   two runs can be checked for differing in only the intended variable.
+## The idea
 
-## 2. The stages
+Code models learn what code looks like. Whether it *runs* is a different question, and it's
+one a computer can answer for free: run the code against tests.
 
-```mermaid
-flowchart TD
-    S2[2 Problem dataset] --> S3[3 Candidate generation]
-    S3 --> S4[4 Persistence and runs]
-    S4 --> S5[5 Docker sandbox]
-    S5 --> S6[6 Test executor]
-    S6 --> S7[7 Ranking]
-    S7 --> S8[8 Preference pairs]
-    S8 --> S9[9 DPO + LoRA training]
-    S9 --> S10[10 Base vs DPO evaluation]
-    S10 --> S11[11 Error analysis]
-    S10 --> S12[12 Packaging]
-    S12 -.orchestrates.-> S2
-```
+So the plan was simple. Give `Qwen2.5-Coder-7B-Instruct` a Python problem and let it write
+several attempts. Run every attempt against the problem's tests inside a locked-down
+container. Pair an attempt that passed with one that failed, and fine-tune the model with
+Direct Preference Optimization (DPO) to prefer the first. No human labels, no AI judge:
+correctness decided by execution.
 
-| Stage | Delivers |
-|---|---|
-| 1. Skeleton | Installable package, CLI, logging, typed configuration |
-| 2. Problem dataset | Problems with reference solutions and tests; importers for BigCodeBench, MBPP and HumanEval; validation |
-| 3. Candidate generation | Model abstraction, five prompt strategies, code extraction, syntax validation |
-| 4. Persistence | Per-run directories, manifests, SHA-256 hashes, atomic writes, resume, retry, integrity checks |
-| 5. Sandbox | Locked-down container execution, resource limits, structured results, security tests |
-| 6. Test executor | Deterministic pytest files per attempt, sandboxed runs, per-test evidence |
-| 7. Ranking | Correctness classes, scores, deterministic per-problem ranking |
-| 8. Preference pairs | Policies, filters, selection, deduplication, problem-level splits |
-| 9. Training | DPO with LoRA or QLoRA, preflight checks, metrics, checkpointing, adapter reload |
-| 10. Evaluation | Paired generation, pass@k, paired bootstrap, McNemar, verdicts, leakage checks |
-| 11. Error analysis | Error taxonomy, per-problem improvement and regression, evidence-backed recommendations |
-| 12. Orchestration | One-command experiments, stage graph, caching, resume, lineage, packaging, model registry |
+Then measure it on 508 problems it never trained on, against the unchanged model, with the
+same problems, seeds and settings for both.
 
-A 13th step scaled the whole pipeline from 10 hand-written problems to 1,204 imported ones,
-which forced batched generation, parallel execution and the dual-host design below. It
-began with an audit of the code as built against its specification: thirteen findings,
-including a leakage check that **failed open**, reporting "no leakage" when the split file
-was missing. It now fails closed.
+## Building the machine
 
-Each stage is a Python package (about 59,000 lines in total):
+The pipeline has twelve stages, from importing problems to packaging a model, and grew to
+about 59,000 lines of Python with 3,382 tests. Three parts mattered most.
 
-| Package | Lines | Role |
-|---|---|---|
-| `problems` | 1,900 | schema, importers, reference validation |
-| `generation`, `candidates` | 1,600 | prompting, extraction, validation, candidate storage |
-| `sandbox` | 2,700 | container execution and isolation |
-| `evaluation` | 4,100 | test-file building, result parsing, failure classification |
-| `ranking` | 2,500 | correctness classes and ordering |
-| `preferences` | 6,200 | pair building, selection, splits, audits |
-| `training` | 5,000 | DPO trainer, preflight, hardware checks, verification |
-| `model_evaluation` | 5,800 | benchmark runs, statistics, verdicts, reports |
-| `analysis` | 5,800 | error analysis, diagnostics, resolving power |
-| `pipeline` | 4,400 | orchestration, caching, lineage, experiment definitions |
-| `packaging`, `runs`, `sft`, `verifier` | 4,800 | model packages, run storage, side experiments |
+**The sandbox.** The model's code is untrusted, so it runs only in a container with no
+network, no privileges, a read-only filesystem and hard limits on CPU, memory, processes and
+time. Under load, containers also fail for reasons unrelated to the code, so every failure
+is classified by cause. A container the host killed isn't a wrong answer, and must never
+become a "rejected" training example.
 
-## 3. Artifacts and lineage
+**Lineage.** Every artifact is hashed and versioned, so any training pair can be traced to
+the exact problem, attempt and test run behind it, and any result to the exact data and
+settings that produced it.
 
-Every stage writes a **run directory** with a manifest naming its inputs by run ID and
-content hash, its configuration, library versions and host. Records are JSON Lines with a
-versioned schema.
+**Refusal.** When a result can't be trusted, the system stops: too few training pairs, a
+benchmark problem leaking into training, a comparison too noisy to support a verdict. These
+gates fired on real data more than once.
 
-- **Hashes everywhere.** Problems, attempts, datasets, benchmarks and adapters are
-  identified by SHA-256 of their content. A benchmark whose hash differs from the one
-  recorded is a different benchmark.
-- **Atomic writes.** Files are written to a temporary name and renamed, so a crash never
-  leaves a half-written artifact that looks complete.
-- **Immutable once used.** A dataset or benchmark that has contributed to a result is never
-  edited; a change makes a new version.
-- **Reuse by identity, not by name.** A cached artifact is reused only if its input hashes,
-  configuration, model revision and code version all match the request.
-- **Nothing silently dropped.** Every attempt, pair or problem set aside carries a recorded
-  reason: D4's preference run records 130,857 set-aside pairs, each with its reason.
+GPUs were rented by the hour, and rented GPU servers can't run Docker, so generation and
+training ran on the rented machine and every attempt was executed on a local one. An
+evaluation means 10,160 answers to run, about ten hours of CPU; training D4 took 41 minutes.
 
-## 4. The sandbox
+## Four nulls
 
-```mermaid
-flowchart LR
-    C[attempt text] --> W[candidate.py]
-    T[stored tests] --> B[test_candidate.py<br/>+ conftest.py]
-    W --> D[docker run<br/>fixed argv, no shell]
-    B --> D
-    D --> J[per-test JSON events<br/>on stdout]
-    J --> V[reconcile against the<br/>problem's test list]
-    V --> R[result: passed / failed /<br/>crashed / timeout / infrastructure]
-```
+The first 7B run gained +0.5 points. A smarter way of choosing pairs gave −0.1. A stricter
+policy, +0.1. Supervised fine-tuning instead of DPO, −1.5.
 
-**Isolation:** no network; non-root user; all Linux capabilities dropped; read-only root
-filesystem; limits on CPU, memory, process count, output size and wall time; the container
-is removed after each run. The attempt reaches Python only as a file path in a fixed
-argument list. `shell=True` appears nowhere in the code, and tests assert that.
+It would have been easy to keep turning knobs. Instead, two measurements changed the
+direction.
 
-**Test files.** For each attempt, a pytest file is generated with one test function per
-stored test:
-- *Data-form tests* (hand-written problems) become a call plus a strict equality check, with
-  values written via `repr()`, never by pasting text.
-- *Body-form tests* (MBPP, HumanEval) are the dataset's own assertions, inserted unchanged,
-  because rewriting someone else's assertions can silently change what they check.
-- *BigCodeBench* tests are its `unittest` class; each stored test runs exactly one method
-  and fails if anything other than one test ran.
+**The first:** the model solved 68% of training problems on every attempt. Problems the model
+always solves, or never solves, produce no pairs, because every attempt scores the same. The
+7B run trained on about 400 pairs. A smarter selection rule can't help when there's almost
+nothing to select from.
 
-**Text from an attempt is never pasted into a test file.** This invariant has its own test.
+**The second:** I resampled a stored evaluation to see how precise the benchmark actually was.
+With 508 problems, it can resolve about **±2.1 points**, and adding samples per problem barely
+helps; only more problems would. Every experiment so far had hoped for effects at or below
+that. They hadn't failed. They couldn't have succeeded.
 
-**Results** come back as one JSON line per test on stdout, tagged with a per-run random
-token. The token only prevents accidental collisions with the attempt's own `print`
-output; the real check is that the set of reported tests must exactly match the problem's
-declared tests, or the result is rejected.
+## One change
 
-**Failures are classified, not lumped.** A container killed by the host, a Docker failure
-or memory pressure is an **infrastructure** result: it's retried serially in a quiet slot,
-and it never becomes evidence that the attempt was wrong. A run with more than a configured
-number of unmeasured attempts fails rather than training on a dataset with holes.
+That pointed to a single, testable hypothesis: **DPO isn't failing; it's starved.**
 
-**Parallelism.** Twelve containers run at once. Running in parallel can starve containers of
-CPU and cause false timeouts, so contention is detected and attributed, and affected
-attempts are re-run.
+A problem gives pairs only if the model sometimes solves it. With 5 attempts, a problem the
+model solves 90% of the time usually looks "always solved". With 20, it's much more likely to
+show a failure. So D4 changed exactly one thing, **5 → 20 attempts per problem**, and held
+everything else.
 
-## 5. Generation
+Before running it, I wrote down the bar (at least +2.5 points, with the interval above zero)
+and a stop rule (fewer than 900 pairs would mean the intervention hadn't happened).
 
-Generation runs against a **vLLM server**, batched, with the model's revision pinned. The
-same server can serve the base model and a LoRA adapter side by side (`--enable-lora`), so
-base and DPO answers for a benchmark come from one process on one machine.
+The number of problems able to give a pair rose from 143 to 229, and training records from
+545 to 1,047. The result:
 
-Every attempt records its seed, prompt hash, strategy and generation settings. Generation is
-**deterministic on one machine but not across machines**: on a second GPU, identical seeds
-reproduced 1 of 20 outputs, even with every package version matched, because floating-point
-kernel choices differ and one flipped token changes everything after it. So comparisons are
-always run within one machine, never against a stored run from another.
+**pass@1: 41.9% → 45.2%, +3.35 points, 95% interval +1.55 to +5.35.**
 
-## 6. Two hosts
+The previous adapter, re-measured alongside it, scored +0.24.
 
-Rented GPU servers run in containers, so they can't run Docker themselves. The pipeline is
-split:
+## Trying to break it
 
-| Host | Runs |
-|---|---|
-| Rented GPU (RTX A6000 / A40, 48 GB) | vLLM generation, DPO training |
-| Local machine (RTX 3060, Docker) | sandboxed execution, ranking, pairs, evaluation scoring |
+The benchmark had been used for eight earlier evaluations, so a good result on it was a
+reason to suspect luck. Three checks followed.
 
-Stages are tagged by host, and sync scripts move run directories between them with hashes
-checked on arrival. Training is minutes to an hour; scoring an evaluation's 10,160 answers
-takes about ten hours of local CPU.
+- **Noise floor:** scoring the same base model twice moved pass@1 by 0.04 points.
+- **A new training seed:** +3.31 points, within 0.10 of the original.
+- **A different benchmark** (120 MBPP and HumanEval problems): +1.42 points, with an interval
+  from −1.25 to +4.58. Consistent with a gain, and with none: 120 problems are too few to
+  tell, as predicted before running it.
 
-## 7. Training
+So the gain is real and repeatable on its benchmark, about 80 times the noise floor. Whether
+it carries to other kinds of problems is **not established**: the only route was writing
+about 400 new problems, and I stopped there.
 
-DPO with LoRA (bf16) or QLoRA (4-bit) through TRL's `DPOTrainer`, behind **preflight checks**
-that refuse to start when:
-- the dataset has fewer training pairs than the configured minimum (500);
-- more than 5% of examples would be truncated at the maximum length;
-- more than 5% of parameters would be trainable (guarding against accidental full
-  fine-tuning) or the target layers don't exist;
-- the GPU can't fit the configuration.
+## What it changed in the model
 
-After training, the trainer, model and optimizer are released, CUDA is synchronised and its
-cache cleared, and free memory is **re-measured**, so a temporary low-memory state isn't
-mistaken for a hardware limit. All checkpoints are kept: a lower DPO loss isn't known to mean
-better code, so evaluation, not the trainer, chooses. The saved adapter is reloaded and
-checked before the run is marked complete.
+The gain is largest at pass@1 (+3.3) and smaller at pass@10 (+2.2). DPO mostly made the model
+**right more consistently** on problems it could already sometimes solve, rather than teaching
+it to solve new ones. That fits the mechanism: every pair came from a problem the model
+sometimes got right.
 
-## 8. Evaluation, analysis and orchestration
+The training metrics didn't predict any of this. Earlier runs had healthy-looking training
+curves and no gain; D4's reward accuracy on held-out pairs stayed at chance while its benchmark
+gain replicated.
 
-- **Evaluation** (Stage 10) is described in [Evaluation](evaluation.md).
-- **Error analysis** (Stage 11) classifies every benchmark problem as improved, regressed or
-  unchanged, sorts every failure into a fixed taxonomy (generation failure, no code
-  extracted, syntax error, import error, runtime error, assertion failure, timeout, memory
-  error, infrastructure error) by deterministic rules, never by an AI judge, and recommends a next step such as `refine_data` or `adjust_training`. Each
-  recommendation carries the evidence behind it, or isn't emitted.
-- **Orchestration** (Stage 12) runs a whole experiment from one configuration file as a stage
-  graph, with caching, resume and a lineage record. It packages the result, but **never
-  promotes a model automatically**.
+## What I'd take away
 
-## 9. Gates that stop the system
-
-| The system refuses to... | Because |
-|---|---|
-| admit a problem whose reference fails its own tests | the tests or the reference is wrong |
-| run imported code outside the sandbox, even if routing fails | imported code is unreviewed |
-| count an infrastructure failure as a wrong answer | it would create false training signal |
-| train on too few pairs or too much truncation | the run couldn't answer its question |
-| evaluate when a training problem appears in the benchmark, or the split file is missing | leakage must fail closed |
-| declare improvement on a too-small or too-noisy comparison | it would be `insufficient_evidence` |
-| read an engineering check-run as evidence of improvement | it tests the equipment, not the model |
-| emit a recommendation without evidence, or promote a model automatically | a person decides |
-
-Several of these fired on the project's own data, including the minimum-pairs gate on the
-first 7B run.
-
-## 10. Testing
-
-3,382 automated tests across 174 files (about 45,000 lines):
-
-| Suite | Tests | Needs |
-|---|---|---|
-| Default | 3,306 | nothing beyond Python |
-| Integration | 63 | Docker (sandbox, executor, end-to-end) |
-| GPU | 13 | a CUDA GPU |
-
-Tests check artifacts, not just exit codes: schemas, hashes, lineage, split integrity,
-deterministic pair selection, trainable-parameter counts, and the sandbox's security
-invariants.
+- **Measure your measurement first.** Know the smallest effect your benchmark can see before
+  designing anything that needs to see it.
+- **For a strong model, the scarce resource is problems it sometimes fails.** Count them
+  before training.
+- **Diagnose before you tweak.** The best experiments here were the cheap ones that separated
+  explanations.
+- **Write the bar down first, and label "couldn't tell" honestly.** It's a different result
+  from "no effect".
+- **Evaluate exactly what you ship.**
